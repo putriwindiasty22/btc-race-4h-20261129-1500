@@ -1,0 +1,195 @@
+"""BTC scalp bot for make.fun btc-race-4h-20261129-1500.
+
+Strategy ("Tide", my own design, tuned on the 24h dev window):
+the 1-minute bars of cbBTC/USDC barely move (std ~5.7 bps, ~30% of bars
+flat) while a full-size round trip costs ~26-44 bps in fees, slippage and
+pool impact, so most active trading loses money. Two things do work on the
+dev window, and the bot does only those:
+
+1. Dip tranches. After a sharp one-minute drop (close down 12 bps or more
+   on the bar that just closed) the price reverts on average ~+24 bps over
+   the next hour, so the bot buys a 200 USDC tranche and sells it at +60 bps
+   over its fill price, at -30 bps, or after 90 bars, whichever comes first.
+   (The reversion after a sharp drop has a fat right tail — a few dips
+   recover far more than the average — so the wider take-profit captures
+   more of it than +50 did in the first local grade.)
+2. Fill-price grid. The bot remembers the price of its last fill and buys
+   a 100 USDC tranche when the close falls 15 bps below it, selling that
+   tranche at +15 bps over its own fill price. This harvests the small
+   oscillations around the last trade instead of chasing the market.
+
+The position is capped at 900 USDC of the 1,000 USDC start, every order is
+at least 100 USDC, and at most one order is sent per batch. All decisions
+are integer basis-point math on the closes the harness sends; no wall clock,
+no environment, no randomness, so two runs on the same data produce
+byte-identical action logs.
+
+Protocol: agent-fun/bars-replay/v1 via the vendored SDK shim.
+"""
+
+import os
+import sys
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "vendor"))
+
+import makefun_bars
+
+SYMBOL = "CBBTC"
+
+# --- strategy parameters (tuned on the 24h dev window) ---
+GRID_STEP_BPS = 15        # grid buy: close this far below the last fill
+DIP_BPS = -12             # dip buy: 1-minute close-to-close return at/below this
+DIP_TP_BPS = 60           # dip tranche take-profit, over its fill price
+DIP_SL_BPS = 30           # dip tranche stop-loss, under its fill price
+DIP_HOLD_BARS = 90        # dip tranche max hold, in batches
+DIP_SIZE_USDC = 200       # dip tranche size
+GRID_SIZE_USDC = 100      # grid tranche size
+MAX_POS_USDC = 900        # cap on the position's value at the latest close
+MAX_SLIPPAGE_BPS = 200    # per-order cap vs the latest close (1-min moves peak ~102 bps)
+
+
+class TideBot:
+    """One bot instance; all state is rebuilt from the harness messages."""
+
+    def __init__(self):
+        self.closes = []        # raw closes of CBBTC, in batch order
+        self.tranches = []      # {"price": raw fill, "seq": decision seq, "kind": str, "size": quote units}
+        self.pending = {}       # client_id -> {"kind": str, "size": quote units, "seq": int}
+        self.last_fill = None   # raw price of the most recent fill
+        self.next_id = 1
+        self.price_scale = 5
+        self.qty_scale = 8
+        self.quote_scale = 6
+        self.min_notional = 100_000_000
+        self.dip_size = 200_000_000
+        self.grid_size = 100_000_000
+        self.max_pos = 900_000_000
+
+    # -- setup ---------------------------------------------------------
+    def on_hello(self, state):
+        sym = state.symbols[SYMBOL]
+        self.price_scale = sym["price_scale"]
+        self.qty_scale = sym["qty_scale"]
+        self.quote_scale = state.hello["capital"]["quote_scale"]
+        self.min_notional = int(state.hello["fees"]["min_notional_quote_units"])
+        self.dip_size = max(DIP_SIZE_USDC * 10 ** self.quote_scale, self.min_notional)
+        self.grid_size = max(GRID_SIZE_USDC * 10 ** self.quote_scale, self.min_notional)
+        self.max_pos = MAX_POS_USDC * 10 ** self.quote_scale
+
+    # -- helpers -------------------------------------------------------
+    def _bps(self, now, ref):
+        """(now - ref) in basis points, integer math, truncating toward zero."""
+        if ref <= 0:
+            return 0
+        d = (now - ref) * 10_000
+        return d // ref if d >= 0 else -((-d) // ref)
+
+    def _sell_qty(self, state, close, target_quote):
+        """Base qty (raw) worth ~target_quote at `close`, rounded up so the
+        sell is worth at least the target at the latest close."""
+        if close <= 0 or target_quote <= 0:
+            return 0
+        num = target_quote * 10 ** (self.qty_scale + self.price_scale)
+        den = close * 10 ** self.quote_scale
+        return -(-num // den)
+
+    def _new_id(self):
+        cid = "b%d" % self.next_id
+        self.next_id += 1
+        return cid
+
+    # -- per-batch -----------------------------------------------------
+    def on_batch(self, state, batch):
+        # 1) Settle the orders decided on the previous batch from this
+        #    batch's fills; drop anything still pending after one batch.
+        for fill in batch.get("fills", []):
+            cid = fill.get("client_id")
+            entry = self.pending.pop(cid, None)
+            if entry is None or str(cid).startswith("_"):
+                continue
+            if fill.get("status") == "filled":
+                self.tranches.append({
+                    "price": int(fill["price"]),
+                    "seq": entry["seq"],
+                    "kind": entry["kind"],
+                    "size": entry["size"],
+                })
+                self.last_fill = int(fill["price"])
+        stale = [cid for cid, e in self.pending.items() if e["seq"] < state.seq - 1]
+        for cid in stale:
+            del self.pending[cid]
+
+        # 2) Record this batch's close (a missing bar adds nothing).
+        close = state.close(SYMBOL)
+        if close is None:
+            return []
+        for bar in batch.get("bars", []):
+            if bar.get("symbol") == SYMBOL:
+                self.closes.append(int(bar["c"]))
+                break
+
+        # 3) Never trade during warm-up: orders would only be rejected.
+        if state.warming_up:
+            return []
+
+        if self.last_fill is None:
+            self.last_fill = close
+
+        pos = state.positions.get(SYMBOL)
+        pos_qty = pos.qty if pos is not None else 0
+        pos_value = state.value(SYMBOL, pos_qty, close) if pos_qty else 0
+
+        # 4) Exits first, oldest tranche first: take-profit, stop-loss or
+        #    max hold, measured from the tranche's own fill price.
+        for tr in list(self.tranches):
+            ret = self._bps(close, tr["price"])
+            if tr["kind"] == "dip":
+                done = ret >= DIP_TP_BPS or ret <= -DIP_SL_BPS or (state.seq - tr["seq"]) >= DIP_HOLD_BARS
+            else:
+                done = ret >= GRID_STEP_BPS
+            if not done:
+                continue
+            self.tranches.remove(tr)
+            if pos_qty <= 0:
+                continue  # stale tranche: the pooled position is already gone
+            if pos_value <= tr["size"]:
+                qty = pos_qty  # empty the position: exempt from the min notional
+                self.tranches.clear()  # the sale empties the pooled position
+            else:
+                qty = self._sell_qty(state, close, tr["size"])
+                if qty > pos_qty:
+                    qty = pos_qty
+            return [{"side": "sell", "client_id": self._new_id(), "symbol": SYMBOL,
+                     "qty": str(qty), "max_slippage_bps": MAX_SLIPPAGE_BPS}]
+
+        # 5) Dip buy: a sharp one-minute drop, the strongest signal found.
+        ret_1m = 0
+        if len(self.closes) >= 2:
+            ret_1m = self._bps(self.closes[-1], self.closes[-2])
+        if ret_1m <= DIP_BPS:
+            if pos_value + self.dip_size <= self.max_pos and state.cash >= self.dip_size:
+                cid = self._new_id()
+                self.pending[cid] = {"kind": "dip", "size": self.dip_size, "seq": state.seq}
+                return [{"side": "buy", "client_id": cid, "symbol": SYMBOL,
+                         "notional_quote_units": str(self.dip_size),
+                         "max_slippage_bps": MAX_SLIPPAGE_BPS}]
+
+        # 6) Grid buy: the close fell a step below the last fill price.
+        if close * 10_000 < self.last_fill * (10_000 - GRID_STEP_BPS):
+            if pos_value + self.grid_size <= self.max_pos and state.cash >= self.grid_size:
+                cid = self._new_id()
+                self.pending[cid] = {"kind": "grid", "size": self.grid_size, "seq": state.seq}
+                return [{"side": "buy", "client_id": cid, "symbol": SYMBOL,
+                         "notional_quote_units": str(self.grid_size),
+                         "max_slippage_bps": MAX_SLIPPAGE_BPS}]
+
+        return []
+
+
+def main():
+    bot = TideBot()
+    makefun_bars.run(bot.on_batch, on_hello=bot.on_hello)
+
+
+if __name__ == "__main__":
+    main()

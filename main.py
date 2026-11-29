@@ -19,10 +19,13 @@ dev window, and the bot does only those:
    oscillations around the last trade instead of chasing the market.
 
 The position is capped at 900 USDC of the 1,000 USDC start, every order is
-at least 100 USDC, and at most one order is sent per batch. All decisions
-are integer basis-point math on the closes the harness sends; no wall clock,
-no environment, no randomness, so two runs on the same data produce
-byte-identical action logs.
+at least 100 USDC, and at most one order is sent per batch. A minute with
+no CBBTC bar carries no new price, so the bot settles fills and waits
+rather than re-trading the previous close; the dip rule likewise only
+fires on two consecutive bars, never on a return spanning a gap. All
+decisions are integer basis-point math on the closes the harness sends;
+no wall clock, no environment, no randomness, so two runs on the same data
+produce byte-identical action logs.
 
 Protocol: agent-fun/bars-replay/v1 via the vendored SDK shim.
 """
@@ -52,7 +55,7 @@ class TideBot:
     """One bot instance; all state is rebuilt from the harness messages."""
 
     def __init__(self):
-        self.closes = []        # raw closes of CBBTC, in batch order
+        self.closes = []        # (seq, raw close) of CBBTC, in batch order
         self.tranches = []      # {"price": raw fill, "seq": decision seq, "kind": str, "size": quote units}
         self.pending = {}       # client_id -> {"kind": str, "size": quote units, "seq": int}
         self.last_fill = None   # raw price of the most recent fill
@@ -119,14 +122,20 @@ class TideBot:
         for cid in stale:
             del self.pending[cid]
 
-        # 2) Record this batch's close (a missing bar adds nothing).
-        close = state.close(SYMBOL)
-        if close is None:
-            return []
+        # 2) Record this batch's own CBBTC bar. A minute with no bar
+        #    carries no new price: state.close() would return the previous
+        #    bar's close, and deciding on it would re-fire the same dip /
+        #    grid signal on zero new information (a second dip buy for the
+        #    same drop). Fills are settled above; with no bar, wait for
+        #    the next real one.
+        close = None
         for bar in batch.get("bars", []):
             if bar.get("symbol") == SYMBOL:
-                self.closes.append(int(bar["c"]))
+                close = int(bar["c"])
                 break
+        if close is None:
+            return []
+        self.closes.append((state.seq, close))
 
         # 3) Never trade during warm-up: orders would only be rejected.
         if state.warming_up:
@@ -163,9 +172,12 @@ class TideBot:
                      "qty": str(qty), "max_slippage_bps": MAX_SLIPPAGE_BPS}]
 
         # 5) Dip buy: a sharp one-minute drop, the strongest signal found.
+        #    Only from two consecutive bars: a return spanning a missing
+        #    bar is a multi-minute move, not the one-minute drop this rule
+        #    is tuned on.
         ret_1m = 0
-        if len(self.closes) >= 2:
-            ret_1m = self._bps(self.closes[-1], self.closes[-2])
+        if len(self.closes) >= 2 and self.closes[-1][0] == self.closes[-2][0] + 1:
+            ret_1m = self._bps(self.closes[-1][1], self.closes[-2][1])
         if ret_1m <= DIP_BPS:
             if pos_value + self.dip_size <= self.max_pos and state.cash >= self.dip_size:
                 cid = self._new_id()
